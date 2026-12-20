@@ -1,0 +1,11 @@
+{% extends 'frontend/base.html' %}
+{% block title %}{{ item.name }}{% endblock %}
+{% block content %}
+<a class="back" href="/menu/">← Back to menu</a>
+<section class="detail panel">{% include 'frontend/photo.html' %}
+<div><span class="eyebrow">{{ item.category.name }}</span><h1>{{ item.name }}</h1><p>{{ item.description }}</p><h3>{{ item.price }} PLN</h3>
+<form action="{% url 'add_to_cart' item.pk %}" method="post">{% csrf_token %}
+<label>Portions<input type="number" name="quantity" required min="1" max="50" value="1"></label>
+<button>Add to cart</button></form></div></section>
+{% if items %}<div class="section-title"><h2>You may also like</h2></div>{% include 'frontend/cards.html' %}{% endif %}
+{% endblock %}

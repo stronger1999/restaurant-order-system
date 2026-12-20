@@ -1,375 +1,321 @@
+from datetime import timedelta
 from decimal import Decimal
-import random
+from uuid import uuid4
 
+from django import forms
 from django.contrib import messages
-from django.contrib.auth import authenticate, login, logout
+from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
+from django.db import IntegrityError, transaction
+from django.db.models import Q, Sum
+from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from restaurant.models import MenuItem, RestaurantTable
 from orders.models import Order, OrderItem
+from orders.workflow import NEXT, transition
 from payments.models import Payment
-from payments.tasks import send_payment_notification
+from payments.services import decide, start
+from restaurant.models import MenuItem, RestaurantTable
 
 
-def _cart(request):
-    return request.session.setdefault('cart', {})
+def available():
+    return MenuItem.objects.select_related("category").filter(
+        is_available=True, price__gt=0
+    )
 
 
 def home(request):
-    featured_items = MenuItem.objects.filter(is_available=True)[:6]
-
-    return render(request, 'frontend/home.html', {
-        'featured_items': featured_items
-    })
+    return render(
+        request, "frontend/home.html", {"items": available().order_by("pk")[:4]}
+    )
 
 
 def menu(request):
-    query = request.GET.get('q', '').strip()
-    category = request.GET.get('category', '').strip()
-
-    items = (
-        MenuItem.objects
-        .select_related('category')
-        .filter(is_available=True)
-    )
-
-    if query:
-        items = items.filter(name__icontains=query)
-
-    if category:
-        items = items.filter(category__name__iexact=category)
-
-    items = items.order_by('category__name', 'name')
-
+    query = request.GET.get("q", "").strip()[:100]
+    category = request.GET.get("category", "")
+    items = available()
     categories = (
-        MenuItem.objects
-        .filter(is_available=True)
-        .select_related('category')
-        .values_list('category__name', flat=True)
+        items.order_by("category__name")
+        .values_list("category__name", flat=True)
         .distinct()
-        .order_by('category__name')
+    )
+    if query:
+        items = items.filter(Q(name__icontains=query) | Q(description__icontains=query))
+    if category:
+        items = items.filter(category__name=category)
+    return render(
+        request,
+        "frontend/menu.html",
+        dict(
+            items=items.order_by("pk"),
+            categories=categories,
+            query=query,
+            selected=category,
+        ),
     )
 
-    return render(request, 'frontend/menu.html', {
-        'items': items,
-        'categories': categories,
-        'query': query,
-        'selected_category': category,
-    })
+
 def product_details(request, item_id):
-
-    item = get_object_or_404(
-        MenuItem,
-        id=item_id,
-        is_available=True
+    item = get_object_or_404(available(), pk=item_id)
+    related = available().filter(category=item.category).exclude(pk=item_id)[:3]
+    return render(
+        request, "frontend/product_details.html", dict(item=item, items=related)
     )
 
-    related_items = (
-        MenuItem.objects
-        .filter(
-            category=item.category,
-            is_available=True
-        )
-        .exclude(id=item.id)
-        .order_by('?')[:4]
-    )
-
-    return render(request, 'frontend/product_details.html', {
-        'item': item,
-        'related_items': related_items,
-    })
 
 @require_POST
-def add_to_cart(request, item_id):
-    item = get_object_or_404(MenuItem, id=item_id, is_available=True)
-
-    cart = _cart(request)
-    key = str(item.id)
-
-    cart[key] = cart.get(key, 0) + 1
-
-    request.session.modified = True
-
-    messages.success(request, f'{item.name} added to cart.')
-
-    return redirect('cart')
-
-
-@require_POST
-def increase_quantity(request, item_id):
-    item = get_object_or_404(MenuItem, id=item_id, is_available=True)
-
-    cart = _cart(request)
-    key = str(item.id)
-
-    cart[key] = cart.get(key, 0) + 1
-
-    request.session.modified = True
-
-    return redirect('cart')
-
-
-@require_POST
-def decrease_quantity(request, item_id):
-    cart = _cart(request)
+def update_cart(request, item_id, action):
+    basket = request.session.get("cart", {})
     key = str(item_id)
+    count = basket.get(key, 0)
+    if action == "remove":
+        count = 0
+    elif action == "decrease":
+        count -= 1
+    else:
+        item = get_object_or_404(available(), pk=item_id)
+        try:
+            amount = int(request.POST.get("quantity", 1))
+        except ValueError:
+            amount = 0
+        if not 1 <= amount <= 50 - count:
+            messages.error(request, "Choose between 1 and 50 portions per dish.")
+            return redirect("cart")
+        count += amount
+        if action == "add":
+            messages.success(request, f"{item.name} added to your cart.")
+    if count > 0:
+        basket[key] = count
+    else:
+        basket.pop(key, None)
+    request.session["cart"] = basket
+    request.session.pop("checkout", None)
+    return redirect("cart")
 
-    if key in cart:
-        cart[key] = int(cart[key]) - 1
 
-        if cart[key] <= 0:
-            del cart[key]
-
-    request.session.modified = True
-
-    return redirect('cart')
-
-
-@require_POST
-def remove_from_cart(request, item_id):
-    cart = _cart(request)
-
-    cart.pop(str(item_id), None)
-
-    request.session.modified = True
-
-    return redirect('cart')
+def summary(request):
+    basket = request.session.get("cart", {})
+    lines = []
+    valid = {}
+    for item in available().filter(pk__in=basket.keys()).order_by("pk"):
+        qty = basket[str(item.pk)]
+        valid[str(item.pk)] = qty
+        lines.append(dict(item=item, qty=qty, total=item.price * qty))
+    if basket != valid:
+        messages.warning(
+            request, "An unavailable dish was removed. Please review your cart."
+        )
+        request.session["cart"] = valid
+        request.session.pop("checkout", None)
+    return dict(lines=lines, total=sum((l["total"] for l in lines), Decimal("0.00")))
 
 
 def cart(request):
-    cart_data = _cart(request)
-
-    ids = [int(i) for i in cart_data.keys()]
-
-    items = MenuItem.objects.filter(id__in=ids)
-
-    lines = []
-    total = Decimal('0.00')
-
-    for item in items:
-        qty = int(cart_data[str(item.id)])
-        line_total = item.price * qty
-        total += line_total
-
-        lines.append({
-            'item': item,
-            'quantity': qty,
-            'line_total': line_total,
-        })
-
-    return render(request, 'frontend/cart.html', {
-        'lines': lines,
-        'total': total,
-    })
+    return render(request, "frontend/cart.html", summary(request))
 
 
-@login_required(login_url='customer_login')
+class CheckoutForm(forms.Form):
+    table = forms.ModelChoiceField(
+        RestaurantTable.objects.filter(is_active=True).order_by("number"),
+        required=False,
+        empty_label="Takeaway",
+    )
+    notes = forms.CharField(
+        required=False,
+        max_length=400,
+        widget=forms.Textarea(
+            attrs={"rows": 3, "placeholder": "For example, sauce on the side"}
+        ),
+    )
+    payment_method = forms.ChoiceField(
+        choices=[("OFFLINE", "Pay at the counter"), ("ONLINE", "BLIK simulator")],
+        widget=forms.RadioSelect,
+        initial="OFFLINE",
+    )
+    outcome = forms.ChoiceField(
+        required=False,
+        choices=[
+            ("demo_success", "Simulate approval"),
+            ("demo_fail", "Simulate decline"),
+        ],
+    )
+    token = forms.UUIDField(widget=forms.HiddenInput)
+
+
+def snapshot(lines):
+    return [[l["item"].pk, l["qty"], str(l["item"].price)] for l in lines]
+
+
+@transaction.atomic
+def place(user, data, lines):
+    current = MenuItem.objects.select_for_update().filter(
+        pk__in=[l["item"].pk for l in lines], is_available=True
+    )
+    prices = dict(current.values_list("pk", "price"))
+    if any(prices.get(l["item"].pk) != l["item"].price for l in lines):
+        raise ValueError("The menu changed. Please check your cart.")
+    order = Order.objects.create(
+        customer=user,
+        table=data["table"],
+        notes=data["notes"],
+        checkout_key=data["token"],
+    )
+    for line in lines:
+        OrderItem.objects.create(
+            order=order,
+            menu_item=line["item"],
+            quantity=line["qty"],
+            unit_price=line["item"].price,
+        )
+    token = (
+        (data["outcome"] or "demo_success")
+        if data["payment_method"] == "ONLINE"
+        else None
+    )
+    return start(order.pk, token, web=True)
+
+
+@login_required
 def checkout(request):
-    cart_data = _cart(request)
-
-    if not cart_data:
-        messages.warning(request, 'Your cart is empty.')
-        return redirect('menu')
-
-    if request.method == 'POST':
-        table_id = request.POST.get('table') or None
-        payment_method = request.POST.get('payment_method', 'OFFLINE')
-        notes = request.POST.get('notes', '')
-
-        table = (
-            RestaurantTable.objects
-            .filter(id=table_id)
-            .first()
-            if table_id
-            else None
-        )
-
-        order = Order.objects.create(
-            customer=request.user,
-            table=table,
-            status='PENDING',
-            notes=notes
-        )
-
-        total = Decimal('0.00')
-
-        items = MenuItem.objects.filter(
-            id__in=[int(i) for i in cart_data.keys()]
-        )
-
-        for item in items:
-            qty = int(cart_data[str(item.id)])
-
-            OrderItem.objects.create(
-                order=order,
-                menu_item=item,
-                quantity=qty,
-                unit_price=item.price
-            )
-
-            total += item.price * qty
-
-        if payment_method == 'ONLINE':
-            blik_code = request.POST.get('blik_code', '').strip()
-
-            if not blik_code.isdigit() or len(blik_code) != 6:
-                payment = Payment.objects.create(
-                    order=order,
-                    method='ONLINE',
-                    status='FAILED',
-                    amount=total,
-                    transaction_reference='BLIK-INVALID',
-                    failure_reason='Invalid BLIK code'
+    ctx = summary(request)
+    if not ctx["lines"]:
+        return redirect("cart")
+    state = request.session.get("checkout", {})
+    if request.method == "POST":
+        form = CheckoutForm(request.POST)
+        if form.is_valid():
+            data = form.cleaned_data
+            if state.get("token") != str(data["token"]) or state.get(
+                "lines"
+            ) != snapshot(ctx["lines"]):
+                messages.error(
+                    request, "Your cart has changed. Check it before ordering again."
                 )
-
-                order.status = 'REJECTED'
-                order.save()
-
-                send_payment_notification.delay(payment.id, payment.status)
-
-                request.session['cart'] = {}
-
-                messages.error(request, 'Order rejected: invalid BLIK code.')
-
-                return redirect('my_orders')
-
-            success_codes = ['111111', '222222', '333333']
-            failed_codes = ['999999', '888888', '777777']
-
-            if blik_code in success_codes:
-                payment_status = 'APPROVED'
-            elif blik_code in failed_codes:
-                payment_status = 'FAILED'
-            else:
-                payment_status = (
-                    'FAILED'
-                    if random.random() < 0.3
-                    else 'APPROVED'
-                )
-
-            payment = Payment.objects.create(
-                order=order,
-                method='ONLINE',
-                status=payment_status,
-                amount=total,
-                transaction_reference=f'BLIK-{blik_code}',
-                failure_reason=(
-                    'Sandbox rejected BLIK payment'
-                    if payment_status == 'FAILED'
-                    else ''
-                )
-            )
-
-            if payment_status == 'FAILED':
-                order.status = 'REJECTED'
-
+                return redirect("cart")
+            try:
+                payment = place(request.user, data, ctx["lines"])
+            except IntegrityError:
+                if not Order.objects.filter(
+                    customer=request.user, checkout_key=data["token"]
+                ).exists():
+                    raise
+                return redirect("my_orders")
+            except ValueError as exc:
+                messages.error(request, str(exc))
+                return redirect("cart")
+            request.session.pop("checkout", None)
+            if payment.status == "FAILED":
                 messages.error(
                     request,
-                    f'Order #{order.id} rejected because payment failed.'
+                    "Demo payment declined. Your cart is saved for another try.",
                 )
             else:
-                order.status = 'SUBMITTED'
-
-                messages.success(
-                    request,
-                    f'Order #{order.id} created successfully.'
-                )
-
-            order.save()
-
-            send_payment_notification.delay(payment.id, payment.status)
-
-        else:
-            payment = Payment.objects.create(
-                order=order,
-                method='OFFLINE',
-                status='PENDING',
-                amount=total
-            )
-
-            order.status = 'SUBMITTED'
-            order.save()
-
-            send_payment_notification.delay(payment.id, payment.status)
-
-            messages.info(
-                request,
-                'Offline payment request created. Waiting for admin approval.'
-            )
-
-        request.session['cart'] = {}
-
-        return redirect('my_orders')
-
-    tables = RestaurantTable.objects.filter(is_active=True).order_by('number')
-
-    return render(request, 'frontend/checkout.html', {
-        'tables': tables
-    })
+                request.session["cart"] = {}
+                messages.success(request, f"Order #{payment.order_id} received.")
+            return redirect("my_orders")
+    else:
+        token = str(uuid4())
+        request.session["checkout"] = dict(token=token, lines=snapshot(ctx["lines"]))
+        form = CheckoutForm(initial={"token": token})
+    return render(request, "frontend/checkout.html", dict(**ctx, form=form))
 
 
-@login_required(login_url='customer_login')
-def my_orders(request):
-    orders = (
-        Order.objects
-        .filter(customer=request.user)
-        .prefetch_related('items__menu_item', 'payments')
-        .order_by('-created_at')
-    )
-
-    return render(request, 'frontend/my_orders.html', {
-        'orders': orders
-    })
-
-
-def customer_login(request):
-    if request.method == 'POST':
-        username = request.POST.get('username')
-        password = request.POST.get('password')
-
-        user = authenticate(
-            request,
-            username=username,
-            password=password
+def cards(qs):
+    stages = ["SUBMITTED", "PREPARING", "READY", "COMPLETED"]
+    for order in qs.select_related("table", "customer").prefetch_related(
+        "payments", "items__menu_item"
+    ):
+        payment = next(iter(order.payments.all()), None)
+        index = stages.index(order.status) if order.status in stages else -1
+        yield dict(
+            order=order, payment=payment, index=index, next=NEXT.get(order.status)
         )
 
-        if user is not None:
-            login(request, user)
-            return redirect('menu')
 
-        messages.error(request, 'Invalid username or password.')
+@login_required
+def my_orders(request):
+    qs = (
+        Order.objects.filter(customer=request.user)
+        .exclude(status="DRAFT")
+        .order_by("-pk")
+    )
+    return render(
+        request,
+        "frontend/my_orders.html",
+        dict(cards=list(cards(qs)), steps=["Received", "Preparing", "Ready", "Served"]),
+    )
 
-    return render(request, 'frontend/login.html')
+
+@staff_member_required(login_url="customer_login")
+def kitchen(request):
+    today = timezone.localdate()
+    active = Order.objects.filter(status__in=NEXT).order_by("pk")
+    start_date = today - timedelta(days=6)
+    paid = Payment.objects.filter(status="APPROVED")
+    sales = paid.filter(updated_at__date=today)
+    days = (
+        paid.filter(updated_at__date__range=(start_date, today))
+        .annotate(day=TruncDate("updated_at"))
+        .values("day")
+        .annotate(amount=Sum("amount"))
+    )
+    amounts = {row["day"]: row["amount"] for row in days}
+    peak = max(amounts.values(), default=1) or 1
+    week = []
+    for i in range(7):
+        day = start_date + timedelta(days=i)
+        value = amounts.get(day, 0)
+        week.append(dict(day=day, value=value, height=round(84 * value / peak)))
+    revenue = sales.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    top = (
+        OrderItem.objects.filter(order_id__in=sales.values("order_id"))
+        .values("menu_item__name")
+        .annotate(units=Sum("quantity"))
+        .order_by("-units")[:5]
+    )
+    return render(
+        request,
+        "frontend/kitchen.html",
+        dict(
+            week=week,
+            cards=list(cards(active)),
+            top=top,
+            revenue=revenue,
+            today=today,
+            sold=sales.count(),
+            pending=Payment.objects.filter(status="PENDING", method="OFFLINE").count(),
+        ),
+    )
+
+
+@staff_member_required(login_url="customer_login")
+@require_POST
+def manage_order(request, pk):
+    order = get_object_or_404(Order, pk=pk)
+    action = request.POST.get("action")
+    try:
+        if action in ("approve", "reject"):
+            payment = get_object_or_404(order.payments, pk=request.POST.get("payment"))
+            decide(payment.pk, request.user, action == "approve")
+        elif action in NEXT.values():
+            transition(pk, action)
+        else:
+            raise ValueError("Unknown action.")
+        messages.success(request, f"Order #{pk} updated.")
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    return redirect("kitchen")
 
 
 def customer_register(request):
-    if request.method == 'POST':
-        form = UserCreationForm(request.POST)
-
-        if form.is_valid():
-            user = form.save()
-
-            login(
-                request,
-                user,
-                backend='django.contrib.auth.backends.ModelBackend'
-            )
-
-            return redirect('menu')
-
-    else:
-        form = UserCreationForm()
-
-    return render(request, 'frontend/register.html', {
-        'form': form
-    })
-
-
-@login_required(login_url='customer_login')
-def customer_logout(request):
-    logout(request)
-
-    return redirect('home')
+    if request.user.is_authenticated:
+        return redirect("menu")
+    form = UserCreationForm(request.POST if request.method == "POST" else None)
+    if request.method == "POST" and form.is_valid():
+        login(request, form.save(), backend="django.contrib.auth.backends.ModelBackend")
+        return redirect("checkout" if request.session.get("cart") else "menu")
+    return render(request, "frontend/register.html", dict(form=form))

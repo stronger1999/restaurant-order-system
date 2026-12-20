@@ -1,0 +1,10 @@
+.env
+.local-key
+.venv
+.git
+*.sqlite3*
+__pycache__
+.coverage
+media/
+docs/
+.ruff_cache

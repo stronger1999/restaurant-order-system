@@ -1,0 +1,11 @@
+<div class="grid">
+{% for item in items %}
+<article class="dish">
+<a class="picture" href="{% url 'product_details' item.pk %}" aria-label="View {{ item.name }}">{% include 'frontend/photo.html' %}</a>
+<div class="dish-info"><span class="eyebrow">{{ item.category.name }}</span>
+<h3><a href="{% url 'product_details' item.pk %}">{{ item.name }}</a></h3>
+<p>{{ item.description }}</p>
+<form action="{% url 'add_to_cart' item.pk %}" method="post" class="row">{% csrf_token %}<strong>{{ item.price }} PLN</strong><button class="add" aria-label="Add {{ item.name }} to cart">+ Add</button></form></div>
+</article>
+{% empty %}<div class="panel empty"><h3>No matching dishes</h3><a href="/menu/">Clear filters</a></div>{% endfor %}
+</div>

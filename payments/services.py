@@ -1,60 +1,105 @@
-import uuid
-from decimal import Decimal
+from uuid import uuid4
+
 from django.conf import settings
+from django.db import transaction
+
+from orders.models import Order
+from orders.workflow import change
+
 from .models import Payment
+from .tasks import send_payment_notification
 
 
-def _approve_demo_payment(payment):
-    payment.status = Payment.Status.APPROVED
-    payment.transaction_reference = f"SANDBOX-{uuid.uuid4().hex[:12].upper()}"
-    payment.failure_reason = ''
-    payment.save(update_fields=['status', 'failure_reason', 'transaction_reference', 'updated_at'])
-    return payment
+def notify(payment):
+    pk, status = payment.pk, payment.status
+    transaction.on_commit(
+        lambda: send_payment_notification.delay(pk, status), robust=True
+    )
 
 
-def _fail_demo_payment(payment, reason='Sandbox payment failed: declined test card.'):
-    payment.status = Payment.Status.FAILED
-    payment.failure_reason = reason
-    payment.transaction_reference = ''
-    payment.save(update_fields=['status', 'failure_reason', 'transaction_reference', 'updated_at'])
-    return payment
-
-
-def process_sandbox_online_payment(payment, sandbox_token):
-    """Process online payment in a way suitable for university sandbox testing.
-
-    Supported modes:
-    - Demo mode: deterministic tokens without external credentials.
-      tok_success -> APPROVED, tok_fail -> FAILED.
-    - Stripe mode: when STRIPE_DEMO_MODE=False and STRIPE_SECRET_KEY exists,
-      create a Stripe PaymentIntent in sandbox mode.
-    """
-    if sandbox_token in {'tok_fail', 'pm_card_chargeDeclined', '4000000000000002'}:
-        return _fail_demo_payment(payment, 'Sandbox payment failed: card declined / insufficient funds.')
-
-    if getattr(settings, 'STRIPE_DEMO_MODE', True) or not getattr(settings, 'STRIPE_SECRET_KEY', ''):
-        return _approve_demo_payment(payment)
+def sandbox(payment, token):
+    """No card or BLIK numbers are collected. Stripe is test-mode only."""
+    if token in ("demo_success", "demo_fail"):
+        return token == "demo_success"
+    if settings.STRIPE_DEMO_MODE:
+        if token not in ("tok_success", "tok_fail"):
+            raise ValueError("Use tok_success or tok_fail.")
+        return token == "tok_success"
+    if not settings.STRIPE_SECRET_KEY.startswith("sk_test_") or token not in (
+        "pm_card_visa",
+        "pm_card_chargeDeclined",
+    ):
+        raise ValueError("Stripe test key and a supported test method are required.")
+    import stripe
 
     try:
-        import stripe
-        stripe.api_key = settings.STRIPE_SECRET_KEY
-        amount_minor = int(Decimal(payment.amount) * 100)
         intent = stripe.PaymentIntent.create(
-            amount=amount_minor,
-            currency=getattr(settings, 'STRIPE_CURRENCY', 'pln'),
-            payment_method=sandbox_token,
+            api_key=settings.STRIPE_SECRET_KEY,
+            amount=int(payment.amount * 100),
+            currency="pln",
+            payment_method=token,
+            payment_method_types=["card"],
             confirm=True,
-            automatic_payment_methods={'enabled': True, 'allow_redirects': 'never'},
-            metadata={'order_id': str(payment.order_id), 'payment_id': str(payment.id)},
+            idempotency_key=f"numidia-{payment.order_id}-{payment.pk}",
         )
-        if intent.status in {'succeeded', 'requires_capture'}:
-            payment.status = Payment.Status.APPROVED
-            payment.transaction_reference = intent.id
-            payment.failure_reason = ''
+    except stripe.CardError:
+        return False
+    except stripe.StripeError as exc:
+        raise ValueError("Stripe test service unavailable.") from exc
+    payment.transaction_reference = intent.id
+    return intent.status == "succeeded"
+
+
+@transaction.atomic
+def start(order_id, token=None, *, web=False):
+    order = Order.objects.select_for_update().get(pk=order_id)
+    if order.status not in ("DRAFT", "SUBMITTED") or order.payments.exists():
+        raise ValueError("This order already has a payment or is closed.")
+    if (
+        order.total_amount <= 0
+        or order.items.filter(menu_item__is_available=False).exists()
+    ):
+        raise ValueError(
+            "Check that all items are available and the total is positive."
+        )
+    if order.table_id and not order.table.is_active:
+        raise ValueError("This table is no longer available.")
+    if token is not None and not web and token.startswith("demo_"):
+        raise ValueError("Invalid API test token.")
+    payment = Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        method="ONLINE" if token is not None else "OFFLINE",
+    )
+    if token is not None:
+        payment.transaction_reference = "DEMO-" + uuid4().hex[:12]
+        if sandbox(payment, token):
+            payment.status = "APPROVED"
         else:
-            payment.status = Payment.Status.FAILED
-            payment.failure_reason = f'Stripe sandbox returned status: {intent.status}'
-        payment.save(update_fields=['status', 'failure_reason', 'transaction_reference', 'updated_at'])
-        return payment
-    except Exception as exc:
-        return _fail_demo_payment(payment, f'Stripe sandbox error: {exc}')
+            payment.status = "FAILED"
+            payment.failure_reason = "Demo payment declined. No money was charged."
+        payment.save()
+    change(order, "REJECTED" if payment.status == "FAILED" else "SUBMITTED")
+    notify(payment)
+    return payment
+
+
+@transaction.atomic
+def decide(pk, user, approve):
+    if not user.is_staff:
+        raise ValueError("Staff only.")
+    order = Order.objects.select_for_update().get(payments__pk=pk)
+    payment = Payment.objects.select_for_update().get(pk=pk)
+    if (
+        payment.method != "OFFLINE"
+        or payment.status != "PENDING"
+        or order.status != "SUBMITTED"
+    ):
+        raise ValueError("Only a pending counter payment can be reviewed.")
+    payment.status = "APPROVED" if approve else "REJECTED"
+    payment.approved_by = user
+    payment.save()
+    if not approve:
+        change(order, "REJECTED")
+    notify(payment)
+    return payment
