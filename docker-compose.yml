@@ -1,64 +1,55 @@
+x-app: &app
+  build: .
+  environment:
+    USE_SQLITE: "False"
+    DB_HOST: db
+    DB_PORT: "3306"
+    DB_USER: restaurant_user
+    DB_PASSWORD: localdb
+    DB_NAME: restaurant_db
+    CELERY_TASK_ALWAYS_EAGER: "False"
+    CELERY_BROKER_URL: amqp://numidia:queue-local@rabbitmq:5672//
+    SECRET_KEY: ${SECRET_KEY:-numidia-local-compose-only-development-key-do-not-publish}
+  depends_on:
+    db:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
 services:
   db:
-    image: mysql:8.0
+    image: mysql:8.4
     environment:
       MYSQL_DATABASE: restaurant_db
       MYSQL_USER: restaurant_user
-      MYSQL_PASSWORD: restaurant_pass
-      MYSQL_ROOT_PASSWORD: rootpass
-    ports:
-      - "3306:3306"
+      MYSQL_PASSWORD: localdb
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      interval: 10s
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -urestaurant_user -plocaldb restaurant_db -e 'SELECT 1'"]
+      interval: 5s
       timeout: 5s
-      retries: 10
-
+      retries: 30
   rabbitmq:
-    image: rabbitmq:3-management
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-
+    image: rabbitmq:4-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: numidia
+      RABBITMQ_DEFAULT_PASS: queue-local
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 6s
+      retries: 30
   web:
-    build: .
-    command: python manage.py runserver 0.0.0.0:8000
+    <<: *app
+    command: sh -c "python manage.py migrate --noinput && python manage.py seed_demo && python manage.py runserver 0.0.0.0:8000 --noreload"
     volumes:
-      - .:/app
+      - media:/app/media
     ports:
-      - "8000:8000"
-    env_file: .env
-    environment:
-      DB_HOST: db
-      DB_PORT: 3306
-      DB_USER: restaurant_user
-      DB_PASSWORD: restaurant_pass
-      CELERY_BROKER_URL: amqp://guest:guest@rabbitmq:5672//
-    depends_on:
-      db:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_started
-
+      - "127.0.0.1:8000:8000"
   celery:
-    build: .
-    command: celery -A restaurant_system worker -l info
-    volumes:
-      - .:/app
-    env_file: .env
-    environment:
-      DB_HOST: db
-      DB_PORT: 3306
-      DB_USER: restaurant_user
-      DB_PASSWORD: restaurant_pass
-      CELERY_BROKER_URL: amqp://guest:guest@rabbitmq:5672//
-    depends_on:
-      db:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_started
-
+    <<: *app
+    command: celery -A restaurant_system worker -l info --concurrency=2
 volumes:
   mysql_data:
+  media:

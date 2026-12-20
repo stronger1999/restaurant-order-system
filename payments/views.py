@@ -1,44 +1,69 @@
-from rest_framework import viewsets, permissions, decorators, response
+from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import extend_schema
+from rest_framework import decorators, permissions, response, viewsets
+
 from orders.models import Order
+
 from .models import Payment
-from .serializers import PaymentSerializer, OnlinePaymentSerializer, OfflinePaymentSerializer
-from .services import process_sandbox_online_payment
-from .tasks import send_payment_notification
+from .serializers import (
+    OfflinePaymentSerializer,
+    OnlinePaymentSerializer,
+    PaymentSerializer,
+)
+from .services import decide, start
+
 
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PaymentSerializer
     permission_classes = [permissions.IsAuthenticated]
+
     def get_queryset(self):
-        qs = Payment.objects.select_related('order','approved_by').all().order_by('-created_at')
-        return qs if self.request.user.is_staff else qs.filter(order__customer=self.request.user)
-    @decorators.action(detail=False, methods=['post'])
+        if getattr(self, "swagger_fake_view", False):
+            return Payment.objects.none()
+        qs = Payment.objects.select_related("order", "approved_by").order_by(
+            "-created_at"
+        )
+        return (
+            qs
+            if self.request.user.is_staff
+            else qs.filter(order__customer=self.request.user)
+        )
+
+    def perform(self, fn, *args):
+        try:
+            return response.Response(PaymentSerializer(fn(*args)).data)
+        except ValueError as e:
+            return response.Response({"detail": str(e)}, status=400)
+
+    def pay(self, request, serializer):
+        data = serializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        qs = Order.objects.all()
+        if not request.user.is_staff:
+            qs = qs.filter(customer=request.user)
+        order = get_object_or_404(qs, pk=data.validated_data["order_id"])
+        return self.perform(start, order.pk, data.validated_data.get("sandbox_token"))
+
+    @extend_schema(request=OnlinePaymentSerializer, responses=PaymentSerializer)
+    @decorators.action(detail=False, methods=["post"])
     def online(self, request):
-        s = OnlinePaymentSerializer(data=request.data); s.is_valid(raise_exception=True)
-        order = Order.objects.get(id=s.validated_data['order_id'])
-        if not request.user.is_staff and order.customer != request.user:
-            return response.Response({'detail':'Not allowed.'}, status=403)
-        payment = Payment.objects.create(order=order, method=Payment.Method.ONLINE, amount=order.total_amount)
-        payment = process_sandbox_online_payment(payment, s.validated_data['sandbox_token'])
-        send_payment_notification.delay(payment.id, payment.status)
-        return response.Response(PaymentSerializer(payment).data)
-    @decorators.action(detail=False, methods=['post'])
+        return self.pay(request, OnlinePaymentSerializer)
+
+    @extend_schema(request=OfflinePaymentSerializer, responses=PaymentSerializer)
+    @decorators.action(detail=False, methods=["post"])
     def offline(self, request):
-        s = OfflinePaymentSerializer(data=request.data); s.is_valid(raise_exception=True)
-        order = Order.objects.get(id=s.validated_data['order_id'])
-        if not request.user.is_staff and order.customer != request.user:
-            return response.Response({'detail':'Not allowed.'}, status=403)
-        payment = Payment.objects.create(order=order, method=Payment.Method.OFFLINE, status=Payment.Status.PENDING, amount=order.total_amount)
-        return response.Response(PaymentSerializer(payment).data)
-    @decorators.action(detail=True, methods=['post'], permission_classes=[permissions.IsAdminUser])
+        return self.pay(request, OfflinePaymentSerializer)
+
+    @extend_schema(request=None, responses=PaymentSerializer)
+    @decorators.action(
+        detail=True, methods=["post"], permission_classes=[permissions.IsAdminUser]
+    )
     def approve_offline(self, request, pk=None):
-        payment = self.get_object()
-        if payment.method != Payment.Method.OFFLINE:
-            return response.Response({'detail':'Only offline payments can be approved manually.'}, status=400)
-        payment.status = Payment.Status.APPROVED; payment.approved_by = request.user; payment.save()
-        send_payment_notification.delay(payment.id, payment.status)
-        return response.Response(PaymentSerializer(payment).data)
-    @decorators.action(detail=True, methods=['post'], permission_classes=[permissions.IsAdminUser])
+        return self.perform(decide, self.get_object().pk, request.user, True)
+
+    @extend_schema(request=None, responses=PaymentSerializer)
+    @decorators.action(
+        detail=True, methods=["post"], permission_classes=[permissions.IsAdminUser]
+    )
     def reject_offline(self, request, pk=None):
-        payment = self.get_object(); payment.status = Payment.Status.REJECTED; payment.approved_by = request.user; payment.save()
-        send_payment_notification.delay(payment.id, payment.status)
-        return response.Response(PaymentSerializer(payment).data)
+        return self.perform(decide, self.get_object().pk, request.user, False)

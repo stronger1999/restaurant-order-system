@@ -1,0 +1,29 @@
+name: Numidia checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt playwright
+      - run: python manage.py check
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py spectacular --validate --fail-on-warn --file /tmp/schema.yaml
+      - run: python -m coverage run --source=accounts,orders,payments,restaurant,frontend manage.py test --settings=restaurant_system.test_settings
+      - run: python -m coverage report --fail-under=85
+      - run: python -m playwright install --with-deps chromium
+      - name: Check customer and staff screens
+        run: |
+          python manage.py migrate --noinput
+          python manage.py seed_demo
+          export STAFF_USER=kitchen-ci
+          export STAFF_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(20))')"
+          DJANGO_SUPERUSER_PASSWORD="$STAFF_PASSWORD" python manage.py createsuperuser --noinput --username "$STAFF_USER" --email ci@example.com
+          python manage.py runserver 127.0.0.1:8000 --noreload &
+          curl --retry-connrefused --retry 10 --retry-delay 1 -fsS http://127.0.0.1:8000/ -o /dev/null
+          python tests/browser.py

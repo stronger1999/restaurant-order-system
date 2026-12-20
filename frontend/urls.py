@@ -1,67 +1,36 @@
+from django.contrib.auth.views import LoginView, LogoutView
 from django.urls import path
+
 from . import views
 
 urlpatterns = [
-
-    # HOME
-    path('', views.home, name='home'),
-
-    # MENU
-    path('menu/', views.menu, name='menu'),
-
-    # PRODUCT DETAILS
+    path("", views.home, name="home"),
+    path("menu/", views.menu, name="menu"),
+    path("menu/item/<int:item_id>/", views.product_details, name="product_details"),
+    path("cart/", views.cart, name="cart"),
+    path("checkout/", views.checkout, name="checkout"),
+    path("orders/", views.my_orders, name="my_orders"),
+    path("kitchen/", views.kitchen, name="kitchen"),
+    path("kitchen/<int:pk>/", views.manage_order, name="manage_order"),
     path(
-        'menu/item/<int:item_id>/',
-        views.product_details,
-        name='product_details'
+        "login/",
+        LoginView.as_view(template_name="frontend/login.html"),
+        name="customer_login",
     ),
-
-    # CART
-    path('cart/', views.cart, name='cart'),
-
-    path(
-        'cart/add/<int:item_id>/',
-        views.add_to_cart,
-        name='add_to_cart'
-    ),
-
-    path(
-        'cart/remove/<int:item_id>/',
-        views.remove_from_cart,
-        name='remove_from_cart'
-    ),
-
-    # QUANTITY CONTROLS
-    path(
-        'cart/increase/<int:item_id>/',
-        views.increase_quantity,
-        name='increase_quantity'
-    ),
-
-    path(
-        'cart/decrease/<int:item_id>/',
-        views.decrease_quantity,
-        name='decrease_quantity'
-    ),
-
-    # CHECKOUT
-    path('checkout/', views.checkout, name='checkout'),
-
-    # ORDERS
-    path('orders/', views.my_orders, name='my_orders'),
-
-    # AUTH
-    path('login/', views.customer_login, name='customer_login'),
-
-    path(
-        'register/',
-        views.customer_register,
-        name='customer_register'
-    ),
-
-    path(
-        'logout/',
-        views.customer_logout,
-        name='customer_logout'
-    ),
+    path("register/", views.customer_register, name="customer_register"),
+    path("logout/", LogoutView.as_view(), name="customer_logout"),
 ]
+for action, name in [
+    ("add", "add_to_cart"),
+    ("increase", "increase_quantity"),
+    ("decrease", "decrease_quantity"),
+    ("remove", "remove_from_cart"),
+]:
+    urlpatterns.append(
+        path(
+            f"cart/{action}/<int:item_id>/",
+            views.update_cart,
+            {"action": action},
+            name=name,
+        )
+    )

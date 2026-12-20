@@ -1,245 +1,82 @@
-# Restaurant Order Management System
+# Numidia · Restaurant Order System
 
-## Overview
+I started this project for my Information Systems Engineering course. I wanted to see what happens between someone clicking “Place order” and the kitchen actually getting the order. I picked an Algerian restaurant as the example, with prices in Polish złoty.
 
-Restaurant Order Management System is an enterprise-style web application developed using Django and Django REST Framework.
+The part I found most interesting was keeping track of two things at once. A customer can submit an order and still owe money at the counter. That's why a payment has its own status. You can try it by opening the app in two browser windows.
 
-The system allows customers to browse menu items, place orders, process payments, and track order status. It also provides administrative features for restaurant management and payment approval workflows.
+![Numidia homepage](docs/home.png)
 
-The project was developed as part of the Information Systems Engineering course.
+## Running it on Windows
 
----
+I used Python 3.12. You can run the demo with SQLite, so you don't need a database server or a payment account.
 
-## Features
+1. Extract the whole ZIP into a writable folder.
+2. Double-click **start-windows.cmd**. The first run downloads the Python packages, creates the database and adds 12 dishes.
+3. Choose **Y** to create your own admin account. The password stays invisible while you type. If you already have one, choose **N**.
+4. Open [the restaurant](http://127.0.0.1:8000/) once the server starts. Leave the terminal open. Press Ctrl+C to stop it.
 
-### Authentication
+If Windows can't find `py`, install Python 3.12 with the Python launcher, then reopen CMD.
 
-* User registration and login
-* Google OAuth2 authentication
-* Session-based authentication
+### If you prefer using CMD
 
-### Restaurant Management
+Run these commands from the folder containing manage.py.
 
-* Menu categories management
-* Menu items management
-* Restaurant tables management
-* CRUD operations for all entities
-
-### Order Management
-
-* Shopping cart functionality
-* Checkout process
-* Order status tracking
-* Customer order history
-
-### Payment System
-
-* Online payment simulation (BLIK Sandbox)
-* Offline payment approval
-* Failed payment handling
-* Payment status tracking
-
-### Asynchronous Processing
-
-* RabbitMQ message broker
-* Celery workers
-* Background notifications
-* Payment processing tasks
-
-### API Documentation
-
-* Swagger/OpenAPI documentation
-* REST API endpoints
-
-### Testing
-
-* Automated unit tests
-* Integration tests
-* Coverage reports
-
----
-
-## Technology Stack
-
-### Backend
-
-* Python 3.13
-* Django
-* Django REST Framework
-
-### Database
-
-* MySQL
-
-### Asynchronous Processing
-
-* RabbitMQ
-* Celery
-
-### Authentication
-
-* Google OAuth2
-
-### API Documentation
-
-* Swagger / drf-spectacular
-
-### Testing
-
-* pytest
-* coverage
-
-### Project Management
-
-* GitHub Projects
-
----
-
-## Project Architecture
-
-Frontend → Django → MySQL Database
-
-Django → RabbitMQ → Celery Worker
-
-Celery → Payment Processing & Notifications
-
----
-
-## BLIK Sandbox Simulation
-
-The project includes a sandbox payment simulation inspired by the Polish BLIK payment system.
-
-### Successful Codes
-
-```text
-111111
-222222
-333333
-```
-
-### Failed Codes
-
-```text
-999999
-888888
-777777
-```
-
-Successful payments create approved orders, while failed payments automatically reject orders.
-
----
-
-## Installation
-
-### Clone Repository
-
-```bash
-git clone https://github.com/stronger1999/restaurant-order-system.git
-cd restaurant-order-system
-```
-
-### Create Virtual Environment
-
-```bash
-python -m venv venv
-venv\Scripts\activate
-```
-
-### Install Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### Configure Database
-
-Create a MySQL database and update database settings inside:
-
-```text
-restaurant_system/settings.py
-```
-
-### Run Migrations
-
-```bash
-python manage.py makemigrations
+```bat
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
 python manage.py migrate
-```
-
-### Create Administrator
-
-```bash
+python manage.py seed_demo
 python manage.py createsuperuser
-```
-
----
-
-## Running the Application
-
-### Terminal 1 – RabbitMQ
-
-```bash
-rabbitmq-server.bat
-```
-
-### Terminal 2 – Celery
-
-```bash
-celery -A restaurant_system worker -l info -P solo --without-gossip --without-mingle --without-heartbeat
-```
-
-### Terminal 3 – Django
-
-```bash
 python manage.py runserver
 ```
 
----
+On Linux or macOS, use `python3.12 -m venv .venv` and `source .venv/bin/activate` for the first two commands. After setup I just activate the environment and run `python manage.py runserver`.
 
-## API Documentation
+## A two-minute demo
 
-Swagger documentation is available at:
+1. In one window sign in with the admin account and open [Kitchen](http://127.0.0.1:8000/kitchen/).
+2. In a private window open [the menu](http://127.0.0.1:8000/menu/), search for couscous and order two portions. With the sample menu the total should be 92 PLN.
+3. Go to checkout, create a customer account, choose a table and select **Pay at the counter**.
+4. Back in the kitchen, confirm the payment and move the order through **Start preparing**, **Mark ready** and **Mark served**. The customer can follow it under **My orders**. Both pages check for changes every 10 seconds when visible. You can also refresh manually.
+5. For a second order try **BLIK simulator** and select a decline. The rejected order stays in the history and the dishes stay in the cart so you can try again.
 
-```text
-http://127.0.0.1:8000/api/docs/
+The restaurant and all payments in the web interface are fictional. The simulator never asks for a real banking code. The sales totals are demo data.
+
+![Kitchen board](docs/kitchen.png)
+
+More screenshots are in the [menu](docs/menu.png), [dish details](docs/dish.png), [phone checkout](docs/checkout-mobile.png) and [order history](docs/orders-mobile.png).
+
+## What I used
+
+- Django templates, CSS and a little JavaScript for the customer pages and kitchen board.
+- Django REST Framework and Simple JWT for the API. The website itself uses Django sessions.
+- SQLite for the quick setup. I also kept a Docker Compose configuration for MySQL and RabbitMQ.
+- Celery for logging order and payment updates. Locally these tasks run in the same process. They don't send email or SMS.
+
+To edit prices, upload your own food photos or add tables, use [Django admin](http://127.0.0.1:8000/secure-admin-2026/). The example food pictures are AI-generated illustrations. An uploaded photo takes priority. Running `seed_demo` again adds missing dishes by name and leaves existing prices and accounts alone.
+
+## A couple of things I changed
+
+The first checkout page put the summary beside the form even on a phone. At 390 pixels wide the text was breaking into tiny pieces, so now the summary moves below the form.
+
+I also had a bug where the app emptied the cart after a declined payment. It was frustrating to add every dish again. There's now a test for that case, and each checkout has a unique ID to avoid saving the same order twice.
+
+## Tests
+
+With the virtual environment active, run these from the project folder.
+
+```sh
+python manage.py check
+python manage.py makemigrations --check --dry-run
+python -m coverage run --source=accounts,orders,payments,restaurant,frontend manage.py test --settings=restaurant_system.test_settings
+python -m coverage report -m
 ```
 
----
+The test database is temporary. For the separate browser test, optional integrations and API examples, see [development notes](docs/development.md).
 
-## Automated Tests
+## What I'd still like to add
 
-Run tests:
+I'd like to try the kitchen board with a few people ordering at the same time and compare the current polling with live updates. I'd also like to add a Polish version of the menu.
 
-```bash
-coverage run -m pytest
-```
-
-Generate coverage report:
-
-```bash
-coverage report
-```
-
----
-
-## Project Requirements Coverage
-
-* REST API Architecture
-* OAuth2 Authentication
-* Online Payment Integration
-* Offline Payment Approval
-* Failed Payment Handling
-* RabbitMQ Message Queues
-* Celery Background Tasks
-* Automated Testing
-* Swagger/OpenAPI Documentation
-* GitHub Sprint Methodology
-
----
-
-## Authors
-Mhad saghir b
-Soufyan L
-Information Systems Engineering Project
-
-Restaurant Order Management System
+This is a local university project. Keep the development server private. It isn't ready to take real payments or handle public traffic.

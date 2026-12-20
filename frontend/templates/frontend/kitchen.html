@@ -1,0 +1,26 @@
+{% extends 'frontend/base.html' %}
+{% block title %}Kitchen{% endblock %}
+{% block content %}
+<div class="section-title"><div><span class="eyebrow">Staff · {{ today|date:"j F Y" }}</span><h1>Kitchen board</h1></div><a href="/kitchen/">Refresh ↻</a></div>
+<div data-tracker><div class="metrics">
+<div class="panel"><small>Approved today · demo</small><h3>{{ revenue|floatformat:2 }} PLN</h3></div>
+<div class="panel"><small>Paid today</small><h3>{{ sold }}</h3></div>
+<div class="panel"><small>Open orders</small><h3>{{ cards|length }}</h3></div>
+<div class="panel"><small>Awaiting payment</small><h3>{{ pending }}</h3></div></div>
+<div class="split"><div class="stack">
+{% for c in cards %}<article class="panel stack"><div class="row"><h3>#{{ c.order.pk }} · {{ c.order.table|default:"Takeaway" }}</h3><b>{{ c.order.get_status_display }}</b></div>
+<small>{{ c.order.customer.username }} · {{ c.order.created_at|date:"j M H:i" }} · {{ c.order.total_amount }} PLN</small>
+{% for l in c.order.items.all %}<strong>{{ l.quantity }} × {{ l.menu_item.name }}</strong>{% endfor %}
+{% if c.order.notes %}<div class="payment">{{ c.order.notes }}</div>{% endif %}
+<form method="post" action="{% url 'manage_order' c.order.pk %}" class="actions">{% csrf_token %}
+{% if c.payment.status == 'PENDING' and c.payment.method == 'OFFLINE' %}
+<input type="hidden" name="payment" value="{{ c.payment.id }}"><button name="action" value="approve">Confirm payment</button>
+<button class="text" name="action" value="reject" data-confirm="Reject this payment and close the order?">Reject</button>
+{% elif c.payment.status == 'APPROVED' %}<button name="action" value="{{ c.next }}">{% if c.next == 'PREPARING' %}Start preparing{% elif c.next == 'READY' %}Mark ready{% else %}Mark served{% endif %}</button>
+{% else %}Awaiting payment request{% endif %}</form></article>
+{% empty %}<div class="panel empty">No open orders.</div>{% endfor %}</div>
+<aside class="panel stack"><h3>Last seven days</h3>
+<small>Approved payments · PLN</small>
+<div class="week">{% for day in week %}<div title="{{ day.day|date:'d M' }} · {{ day.value|floatformat:2 }} PLN"><span>{{ day.value|floatformat:0 }}</span><i style="height:{{ day.height }}px"></i>{{ day.day|date:"D" }}</div>{% endfor %}</div>
+<h3>Top dishes today</h3>{% for dish in top %}<div class="row"><span>{{ dish.menu_item__name }}</span><b>× {{ dish.units }}</b></div>{% empty %}<p>No paid orders today.</p>{% endfor %}</aside></div></div>
+{% endblock %}

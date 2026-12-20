@@ -10,3 +10,9 @@ media/
 .DS_Store
 .idea/
 .vscode/
+.local-key
+.venv/
+staticfiles/
+*.sqlite3*
+
+.ruff_cache/

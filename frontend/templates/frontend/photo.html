@@ -1,0 +1,1 @@
+{% if item.image %}<img class="food" src="{{ item.image.url }}" alt="{{ item.name }}" loading="lazy">{% else %}<div class="food {{ item.photo_class }}" role="img" aria-label="{{ item.name }}"></div>{% endif %}
